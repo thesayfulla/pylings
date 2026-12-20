@@ -1,18 +1,18 @@
-"""Tests for the pylings CLI itself.  Run: python3 -m unittest discover -s pylings/tests -v"""
+import os
 import re
-import sys
 import tempfile
 import textwrap
 import unittest
 from pathlib import Path
 
+from pylings import catalog, report, runner
+from pylings.cli import build_parser
+from pylings.commands import COMMANDS, WatchCommand
+from pylings.report import Status
+from pylings.state import State
+from pylings.workflows import WORKFLOWS, workflow_for
+
 ROOT = Path(__file__).resolve().parents[2]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from pylings import catalog, runner  # noqa: E402
-from pylings.state import State  # noqa: E402
-
 EXERCISES = catalog.load(ROOT)
 
 
@@ -32,7 +32,7 @@ class TestCatalog(unittest.TestCase):
         self.assertNotIn("warm-up", levels[first_main:])
         main = [ex.name for ex in EXERCISES[first_main:]]
         self.assertEqual([n[:4] for n in main], [f"ex{i:02d}" for i in range(1, 21)])
-        rank = {lv: i for i, lv in enumerate(catalog.LEVELS)}
+        rank = {lv: i for i, lv in enumerate(catalog.Level)}
         self.assertEqual(levels, sorted(levels, key=rank.__getitem__), "levels must not go backwards")
 
     def test_every_exercise_file_is_listed(self):
@@ -60,7 +60,7 @@ class TestCatalog(unittest.TestCase):
         self.assertEqual(catalog.find(EXERCISES, "strings1").name, "strings1")
         self.assertEqual(catalog.find(EXERCISES, "ex05").name, "ex05_kv_transactions")
         with self.assertRaises(LookupError):
-            catalog.find(EXERCISES, "ex")  # ambiguous
+            catalog.find(EXERCISES, "ex")
         with self.assertRaises(LookupError):
             catalog.find(EXERCISES, "nope")
 
@@ -140,29 +140,29 @@ SyntaxError: invalid syntax
 
 class TestParse(unittest.TestCase):
     def test_pass(self):
-        r = runner.parse(OK_OUTPUT, 0)
-        self.assertEqual((r.status, r.ran), (runner.PASS, 3))
+        r = report.parse(OK_OUTPUT, 0)
+        self.assertEqual((r.status, r.ran), (Status.PASS, 3))
 
     def test_not_started(self):
-        r = runner.parse(NOT_IMPLEMENTED_OUTPUT, 1)
-        self.assertEqual((r.status, r.ran, r.errors), (runner.NOT_STARTED, 2, 2))
+        r = report.parse(NOT_IMPLEMENTED_OUTPUT, 1)
+        self.assertEqual((r.status, r.ran, r.errors), (Status.NOT_STARTED, 2, 2))
 
     def test_mixed_shows_the_assertion(self):
-        r = runner.parse(MIXED_OUTPUT, 1)
-        self.assertEqual((r.status, r.failures, r.errors, r.broken), (runner.FAIL, 1, 1, 2))
+        r = report.parse(MIXED_OUTPUT, 1)
+        self.assertEqual((r.status, r.failures, r.errors, r.broken), (Status.FAIL, 1, 1, 2))
         self.assertIn("FAIL: test_b", r.detail)
         self.assertIn("AssertionError: 1 != 2", r.detail)
 
     def test_crash_before_tests(self):
-        r = runner.parse(CRASH_OUTPUT, 1)
-        self.assertEqual(r.status, runner.ERROR)
+        r = report.parse(CRASH_OUTPUT, 1)
+        self.assertEqual(r.status, Status.ERROR)
         self.assertIn("SyntaxError", r.detail)
 
     def test_long_traceback_is_trimmed(self):
         body = "\n".join(f"  line {i}" for i in range(200))
         out = MIXED_OUTPUT.replace("Traceback (most recent call last):\n  File", body + "\n  File")
-        r = runner.parse(out, 1)
-        self.assertLessEqual(len(r.detail.splitlines()), runner.DETAIL_LINES + 1)
+        r = report.parse(out, 1)
+        self.assertLessEqual(len(r.detail.splitlines()), report.DETAIL_LINES + 1)
         self.assertIn("AssertionError: 1 != 2", r.detail)
 
 
@@ -182,13 +182,13 @@ class TestRunFile(unittest.TestCase):
                 unittest.main()
             """)
             r = runner.run_file(d, rel)
-            self.assertEqual((r.status, r.ran, r.failures), (runner.FAIL, 2, 1))
+            self.assertEqual((r.status, r.ran, r.failures), (Status.FAIL, 2, 1))
 
     def test_timeout(self):
         with tempfile.TemporaryDirectory() as d:
             rel = self.write(d, "import time\ntime.sleep(10)\n")
             r = runner.run_file(d, rel, timeout=0.5)
-            self.assertEqual(r.status, runner.TIMEOUT_STATUS)
+            self.assertEqual(r.status, Status.TIMEOUT)
             self.assertIn("did not finish", r.detail)
 
     def test_solutions_env_is_controlled(self):
@@ -199,12 +199,11 @@ class TestRunFile(unittest.TestCase):
                     def test_env(self): self.assertEqual(os.environ.get("SOLUTIONS"), os.environ.get("EXPECT"))
                 unittest.main()
             """)
-            import os
             os.environ["EXPECT"] = "1"
             try:
                 self.assertTrue(runner.run_file(d, rel, solutions=True).passed)
                 os.environ.pop("EXPECT")
-                os.environ["SOLUTIONS"] = "1"  # a learner's stray env var must not leak in
+                os.environ["SOLUTIONS"] = "1"
                 self.assertTrue(runner.run_file(d, rel).passed)
             finally:
                 os.environ.pop("SOLUTIONS", None)
@@ -249,9 +248,33 @@ class TestState(unittest.TestCase):
             self.assertEqual(State(d).done, set())
 
 
-class TestWarmups(unittest.TestCase):
-    """Every warm-up must fail as shipped and pass with its reference solution."""
+class TestWorkflows(unittest.TestCase):
+    def test_every_mode_has_a_workflow(self):
+        self.assertEqual(set(WORKFLOWS), set(catalog.Mode))
 
+    def test_only_reviews_are_completed_by_hand(self):
+        for ex in EXERCISES:
+            self.assertEqual(workflow_for(ex).completed_by_hand, ex.is_review, ex.name)
+
+
+class TestCommands(unittest.TestCase):
+    ARGUMENTS = {"reset": ["numbers1"], "done": ["ex04"], "solution": ["numbers1"]}
+
+    def test_names_are_unique(self):
+        names = [command.name for command in COMMANDS]
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_every_command_is_dispatched_to_itself(self):
+        for command in COMMANDS:
+            with self.subTest(command.name):
+                args = build_parser().parse_args([command.name, *self.ARGUMENTS.get(command.name, [])])
+                self.assertIs(args.handler, command)
+
+    def test_watch_is_the_default(self):
+        self.assertIsInstance(build_parser().parse_args([]).handler, WatchCommand)
+
+
+class TestWarmups(unittest.TestCase):
     def test_stubs_fail_solutions_pass(self):
         for ex in EXERCISES:
             if not ex.is_warmup:
@@ -262,7 +285,6 @@ class TestWarmups(unittest.TestCase):
                 self.assertTrue(solution.passed, solution.detail)
 
     def test_warmup_solution_matches_stub_tests(self):
-        # The tests section must be identical in the stub and the solution.
         marker = re.compile(r"^# Tests: don't change anything below this line\.$", re.M)
         for ex in EXERCISES:
             if not ex.is_warmup:

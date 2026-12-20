@@ -1,74 +1,68 @@
-"""Progress, stored in .pylings-state.json at the repository root."""
 import json
 import os
+from collections.abc import Sequence
 from pathlib import Path
+
+from .catalog import Exercise
 
 STATE_FILE = ".pylings-state.json"
 
 
 class State:
-    def __init__(self, root):
+    def __init__(self, root: Path | str):
         self.path = Path(root) / STATE_FILE
-        self.done = set()
-        self.hints_shown = {}
-        self.current = None  # name of the exercise the learner is on
-        self._load()
+        saved = self._read_or_start_fresh()
+        self.done: set[str] = set(saved.get("done", []))
+        self.hints_shown: dict[str, int] = dict(saved.get("hints_shown", {}))
+        self.current: str | None = saved.get("current")
 
-    def _load(self):
+    def _read_or_start_fresh(self) -> dict:
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return
-        except (json.JSONDecodeError, OSError):
-            return  # a corrupt state file must not lock the learner out; start fresh
-        self.done = set(data.get("done", []))
-        self.hints_shown = dict(data.get("hints_shown", {}))
-        self.current = data.get("current")
+            return json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
 
-    def save(self):
+    def save(self) -> None:
         data = {"done": sorted(self.done), "hints_shown": self.hints_shown, "current": self.current}
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, self.path)  # atomic: never a half-written state file
+        self._write_atomically(json.dumps(data, indent=2) + "\n")
 
-    # -- progress -----------------------------------------------------------------
-    def is_done(self, ex):
+    def _write_atomically(self, text: str) -> None:
+        temporary = self.path.with_suffix(".tmp")
+        temporary.write_text(text, encoding="utf-8")
+        os.replace(temporary, self.path)
+
+    def is_done(self, ex: Exercise) -> bool:
         return ex.name in self.done
 
-    def mark_done(self, ex):
+    def mark_done(self, ex: Exercise) -> None:
         self.done.add(ex.name)
 
-    def mark_pending(self, ex):
+    def mark_pending(self, ex: Exercise) -> None:
         self.done.discard(ex.name)
 
-    def count_done(self, exercises):
-        return sum(1 for ex in exercises if ex.name in self.done)
+    def forget(self, ex: Exercise) -> None:
+        self.mark_pending(ex)
+        self.hints_shown.pop(ex.name, None)
 
-    def current_exercise(self, exercises):
-        """The selected exercise if it isn't done yet, else the first one that isn't. None = all done."""
-        by_name = {ex.name: ex for ex in exercises}
-        ex = by_name.get(self.current)
-        if ex is not None and not self.is_done(ex):
-            return ex
-        return next((e for e in exercises if not self.is_done(e)), None)
+    def count_done(self, exercises: Sequence[Exercise]) -> int:
+        return sum(self.is_done(ex) for ex in exercises)
 
-    def advance(self, exercises, after):
-        """Select the next exercise that isn't done, searching forward from `after` and wrapping."""
-        n = len(exercises)
-        for step in range(1, n + 1):
-            ex = exercises[(after.index + step) % n]
-            if not self.is_done(ex):
-                self.current = ex.name
-                return ex
-        self.current = None
-        return None
+    def current_exercise(self, exercises: Sequence[Exercise]) -> Exercise | None:
+        pending = [ex for ex in exercises if not self.is_done(ex)]
+        selected = next((ex for ex in pending if ex.name == self.current), None)
+        return selected or next(iter(pending), None)
 
-    # -- hints ----------------------------------------------------------------------
-    def hints_for(self, ex):
+    def advance(self, exercises: Sequence[Exercise], after: Exercise) -> Exercise | None:
+        following = after.index + 1
+        rotation = [*exercises[following:], *exercises[:following]]
+        upcoming = next((ex for ex in rotation if not self.is_done(ex)), None)
+        self.current = upcoming.name if upcoming else None
+        return upcoming
+
+    def hints_for(self, ex: Exercise) -> int:
         return self.hints_shown.get(ex.name, 0)
 
-    def reveal_hint(self, ex):
-        """Show one more hint. Returns the number now shown (capped at the number of hints)."""
+    def reveal_hint(self, ex: Exercise) -> int:
         shown = min(self.hints_for(ex) + 1, len(ex.hints))
         self.hints_shown[ex.name] = shown
         return shown

@@ -1,114 +1,134 @@
-"""Terminal output: colours, progress bar, exercise list, result rendering."""
-import os
-import shutil
-import sys
+from itertools import groupby
 
-from . import runner
+from .catalog import Exercise, Level
+from .report import Result, Status
+from .session import Session
+from .terminal import blue, bold, cyan, dim, green, red, rule, width, yellow
 
+KEYS_HELP = "n next · h hint · r re-run · l list · c check all · x reset · s solution · q quit"
+NEXT_EXERCISE_PROMPT = f"  Press {bold('n')} for the next exercise."
+ALL_DONE = green(bold("🎉 Every exercise is done. Well played!"))
 
-def _colour_enabled(stream=sys.stdout):
-    if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
-        return False
-    return hasattr(stream, "isatty") and stream.isatty()
+MIN_BAR_WIDTH = 10
+BAR_LABEL_WIDTH = 30
 
-
-COLOUR = _colour_enabled()
-
-
-def _style(code):
-    def apply(text):
-        return f"\x1b[{code}m{text}\x1b[0m" if COLOUR else str(text)
-
-    return apply
-
-
-bold, dim = _style("1"), _style("2")
-red, green, yellow, blue, cyan = _style("31"), _style("32"), _style("33"), _style("34"), _style("36")
-
-
-def clear():
-    if COLOUR:
-        sys.stdout.write("\x1b[2J\x1b[H")
-    else:
-        sys.stdout.write("\n" * 2)
-    sys.stdout.flush()
-
-
-def width():
-    return max(40, min(shutil.get_terminal_size((100, 30)).columns, 120))
-
-
-def rule():
-    return dim("─" * width())
-
-
-def progress_bar(done, total):
-    bar_width = max(10, width() - 30)
-    filled = round(bar_width * done / total) if total else 0
-    pct = round(100 * done / total) if total else 0
-    bar = green("█" * filled) + dim("░" * (bar_width - filled))
-    return f"Progress {bar} {done}/{total} ({pct}%)"
-
-
-LEVEL_LABEL = {
-    "warm-up": "Warm-up",
-    "middle": "Middle",
-    "middle+": "Middle+",
-    "senior": "Senior",
-    "staff": "Staff",
+LEVEL_COLOURS = {
+    Level.WARM_UP: cyan,
+    Level.MIDDLE: green,
+    Level.MIDDLE_PLUS: yellow,
+    Level.SENIOR: red,
+    Level.STAFF: blue,
 }
 
 
-def level_tag(level):
-    colour = {"warm-up": cyan, "middle": green, "middle+": yellow, "senior": red, "staff": blue}[level]
-    return colour(f"[{LEVEL_LABEL[level]}]")
+def level_tag(level: Level) -> str:
+    return LEVEL_COLOURS[level](f"[{level.label}]")
 
 
-def exercise_list(exercises, state):
-    current = state.current_exercise(exercises)
-    lines, last_group = [], None
-    for ex in exercises:
-        group = LEVEL_LABEL[ex.level] + (f" · {ex.topic}" if ex.topic else "")
-        if group != last_group:
-            lines.append("")
-            lines.append(bold(group))
-            last_group = group
-        if state.is_done(ex):
-            mark = green("✓")
-        elif current is not None and ex.name == current.name:
-            mark = yellow("▶")
-        else:
-            mark = dim("·")
-        review = dim("  (code review)") if ex.is_review else ""
-        lines.append(f"  {mark} {ex.index + 1:>3}  {ex.name:<26} {dim(ex.path)}{review}")
-    lines.append("")
-    lines.append(f"{progress_bar(state.count_done(exercises), len(exercises))}")
+def progress_bar(session: Session) -> str:
+    done, total = session.done_count, session.total
+    fraction = done / total
+    bar_width = max(MIN_BAR_WIDTH, width() - BAR_LABEL_WIDTH)
+    filled = round(bar_width * fraction)
+    bar = green("█" * filled) + dim("░" * (bar_width - filled))
+    return f"Progress {bar} {done}/{total} ({round(100 * fraction)}%)"
+
+
+def exercise_list(session: Session) -> str:
+    current = session.current
+    lines = []
+    for heading, group in groupby(session.exercises, key=_group_heading):
+        lines += ["", bold(heading)]
+        lines += [_exercise_row(ex, _progress_mark(ex, session, current)) for ex in group]
+    lines += ["", progress_bar(session)]
     return "\n".join(lines)
 
 
-def result_summary(ex, result):
-    """One or more lines describing a test run."""
-    if result.status == runner.PASS:
-        msg = green(bold(f"✓ All {result.ran} tests pass!"))
-        if not ex.is_warmup:
-            msg += "\n  Before moving on, answer the Discussion questions at the end of the spec."
-        return msg + "\n  Press " + bold("n") + " for the next exercise."
-    if result.status == runner.NOT_STARTED:
-        return yellow(f"· Not started yet: {result.broken} of {result.ran} tests are waiting for your code.") + \
-            f"\n  Open {bold(ex.path)} and replace the `raise NotImplementedError` parts."
-    if result.status == runner.TIMEOUT_STATUS:
-        return red("✗ " + result.detail)
-    if result.status == runner.ERROR:
-        return red(f"✗ {ex.path} crashed before the tests could run:") + "\n\n" + result.detail
-    return red(f"✗ {result.broken} of {result.ran} tests failing") + "\n\n" + result.detail
+def _group_heading(ex: Exercise) -> str:
+    return f"{ex.level.label} · {ex.topic}" if ex.topic else ex.level.label
 
 
-def hints_block(ex, shown, more="press h"):
+def _progress_mark(ex: Exercise, session: Session, current: Exercise | None) -> str:
+    if session.state.is_done(ex):
+        return green("✓")
+    return yellow("▶") if ex == current else dim("·")
+
+
+def _exercise_row(ex: Exercise, mark: str) -> str:
+    review_note = dim("  (code review)") if ex.is_review else ""
+    return f"  {mark} {ex.number:>3}  {ex.name:<26} {dim(ex.path)}{review_note}"
+
+
+def check_row(mark: str, ex: Exercise, note: str = "") -> str:
+    return f"  {mark} {ex.name:<28} {note}".rstrip()
+
+
+def result_summary(ex: Exercise, result: Result) -> str:
+    match result.status:
+        case Status.PASS:
+            return _passed_summary(ex, result)
+        case Status.NOT_STARTED:
+            waiting = f"· Not started yet: {result.broken} of {result.ran} tests are waiting for your code."
+            return f"{yellow(waiting)}\n  Open {bold(ex.path)} and replace the `raise NotImplementedError` parts."
+        case Status.TIMEOUT:
+            return red(f"✗ {result.detail}")
+        case Status.ERROR:
+            return red(f"✗ {ex.path} crashed before the tests could run:") + f"\n\n{result.detail}"
+        case Status.FAIL:
+            return red(f"✗ {result.broken} of {result.ran} tests failing") + f"\n\n{result.detail}"
+
+
+def _passed_summary(ex: Exercise, result: Result) -> str:
+    lines = [green(bold(f"✓ All {result.ran} tests pass!"))]
+    if not ex.is_warmup:
+        lines.append("  Before moving on, answer the Discussion questions at the end of the spec.")
+    lines.append(NEXT_EXERCISE_PROMPT)
+    return "\n".join(lines)
+
+
+def review_summary(ex: Exercise, done: bool) -> str:
+    lines = [
+        yellow("Code review exercise: no tests."),
+        f"  Read {bold(ex.path)} and write down every bug you find:",
+        "  what goes wrong, an input that triggers it, and the fix.",
+    ]
+    if done:
+        lines += [green(f"\n✓ Marked done. Answer key: {ex.solution}"), NEXT_EXERCISE_PROMPT]
+    else:
+        lines.append(f"\n  When you're finished, press {bold('n')} to mark it done and see the answer key.")
+    return "\n".join(lines)
+
+
+def hints_block(ex: Exercise, shown: int, more: str = "press h") -> str:
     if not shown:
         return ""
     lines = [bold("Hints")]
-    for i, hint in enumerate(ex.hints[:shown], 1):
-        lines.append(f"  {i}. {hint}")
-    if shown < len(ex.hints):
-        lines.append(dim(f"  ({len(ex.hints) - shown} more: {more})"))
+    lines += [f"  {number}. {hint}" for number, hint in enumerate(ex.hints[:shown], 1)]
+    remaining = len(ex.hints) - shown
+    if remaining > 0:
+        lines.append(dim(f"  ({remaining} more: {more})"))
+    return "\n".join(lines)
+
+
+def reset_message(ex: Exercise) -> str:
+    return f"{ex.path} restored to the original."
+
+
+def watch_screen(session: Session, ex: Exercise, summary: str, message: str) -> str:
+    lines = [
+        bold("pylings") + dim(" · Python interview trainer"),
+        progress_bar(session),
+        rule(),
+        f"{bold(f'{ex.number}/{session.total}  {ex.name}')}  {level_tag(ex.level)}",
+        f"Edit:  {cyan(ex.path)}",
+        rule(),
+        summary,
+    ]
+    hints = hints_block(ex, session.state.hints_for(ex))
+    if hints:
+        lines += [rule(), hints]
+    lines.append(rule())
+    if message:
+        lines.append(message)
+    lines.append(dim(KEYS_HELP))
     return "\n".join(lines)

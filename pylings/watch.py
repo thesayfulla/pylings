@@ -1,222 +1,164 @@
-"""Watch mode: re-run the current exercise on every save, react to single key presses."""
 import contextlib
-import os
-import select
-import sys
 import time
-from pathlib import Path
 
-from . import actions, runner, ui
+from . import actions, keyboard, ui
+from .catalog import Exercise
+from .keyboard import Keyboard
+from .report import Result
+from .session import Session
+from .terminal import clear, cyan, dim, green, red, yellow
+from .workflows import Workflow, workflow_for
 
-POLL_SECONDS = 0.3
-
-KEYS_HELP = (
-    "n next · h hint · r re-run · l list · c check all · x reset · s solution · q quit"
-)
-
-
-@contextlib.contextmanager
-def _cbreak(fd):
-    """Deliver key presses one at a time, without Enter; always restore the terminal."""
-    import termios
-    import tty
-
-    old = termios.tcgetattr(fd)
-    try:
-        tty.setcbreak(fd)
-        yield
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old)
-
-
-def _mtimes(root, ex):
-    out = {}
-    for rel in ex.watched_files():
-        with contextlib.suppress(OSError):
-            out[rel] = (Path(root) / rel).stat().st_mtime_ns
-    return out
+EDITOR_SAVE_GRACE_SECONDS = 0.05
 
 
 class Watcher:
-    def __init__(self, root, exercises, state):
-        self.root = root
-        self.exercises = exercises
-        self.state = state
-        self.ex = state.current_exercise(exercises)
-        self.result = None
+    def __init__(self, session: Session, exercise: Exercise, keys: Keyboard):
+        self.session = session
+        self.state = session.state
+        self.exercise = exercise
+        self.keyboard = keys
+        self.result: Result | None = None
         self.message = ""
-        self.interactive = sys.stdin.isatty()
+        self.running = True
+        self.modified_times: dict[str, int] = {}
+        self.commands = {
+            "n": self.go_next,
+            "h": self.show_hint,
+            "r": self.run_exercise,
+            "l": self.show_list,
+            "c": self.check_all,
+            "x": self.confirm_reset,
+            "s": self.show_solution,
+            "q": self.quit,
+        }
 
-    # -- input ----------------------------------------------------------------------
-    def read_key(self, timeout=None):
-        """One key press (cbreak mode) or None on timeout."""
-        fd = sys.stdin.fileno()
-        ready, _, _ = select.select([fd], [], [], timeout)
-        if not ready:
-            return None
-        data = os.read(fd, 1)
-        if not data:
-            raise EOFError
-        return data.decode(errors="ignore").lower()
+    @property
+    def workflow(self) -> Workflow:
+        return workflow_for(self.exercise)
 
-    def wait_for_key(self, prompt="Press any key to go back."):
-        print("\n" + ui.dim(prompt), flush=True)
-        if self.interactive:
-            self.read_key()
+    def loop(self) -> None:
+        self.run_exercise()
+        with self.keyboard.capture(), contextlib.suppress(EOFError):
+            while self.running:
+                self.render()
+                self.handle_next_event()
+
+    def render(self) -> None:
+        summary = self.workflow.summary(self.exercise, self.result, self.state.is_done(self.exercise))
+        clear()
+        print(ui.watch_screen(self.session, self.exercise, summary, self.message), flush=True)
+        self.message = ""
+
+    def handle_next_event(self) -> None:
+        while (key := self.keyboard.poll_command()) is None:
+            if self.files_changed():
+                time.sleep(EDITOR_SAVE_GRACE_SECONDS)
+                self.run_exercise()
+                return
+        if key in self.commands:
+            self.commands[key]()
+
+    def files_changed(self) -> bool:
+        return self.read_modified_times() != self.modified_times
+
+    def read_modified_times(self) -> dict[str, int]:
+        modified_times = {}
+        for path in self.exercise.watched_files:
+            with contextlib.suppress(OSError):
+                modified_times[path] = (self.session.root / path).stat().st_mtime_ns
+        return modified_times
+
+    def run_exercise(self) -> None:
+        self.modified_times = self.read_modified_times()
+        self.result = self.workflow.run(self.exercise, self.session.root)
+        if self.result and self.result.passed and not self.state.is_done(self.exercise):
+            self.complete_exercise()
+
+    def complete_exercise(self) -> None:
+        self.state.mark_done(self.exercise)
+        self.state.current = self.exercise.name
+        self.state.save()
+
+    def go_next(self) -> None:
+        if self.state.is_done(self.exercise):
+            self.open_next_exercise()
+        elif self.workflow.completed_by_hand:
+            self.complete_exercise()
         else:
-            input()
+            self.message = yellow("Not done yet: the tests have to pass first.")
 
-    # -- drawing --------------------------------------------------------------------
-    def run_current(self):
-        if self.ex is None or self.ex.is_review:
-            self.result = None
+    def open_next_exercise(self) -> None:
+        upcoming = self.session.advance(self.exercise)
+        self.state.save()
+        if upcoming is None:
+            self.quit()
             return
-        self.result = runner.run(self.ex, self.root)
-        if self.result.passed and not self.state.is_done(self.ex):
-            self.state.mark_done(self.ex)
-            self.state.current = self.ex.name  # stay here until the learner presses n
+        self.exercise = upcoming
+        self.run_exercise()
+
+    def show_hint(self) -> None:
+        if not self.exercise.hints:
+            self.message = dim("This exercise has no hints.")
+        elif self.state.hints_for(self.exercise) >= len(self.exercise.hints):
+            self.message = dim("No more hints. Re-read the spec and the failing test.")
+        else:
+            self.state.reveal_hint(self.exercise)
             self.state.save()
 
-    def render(self):
-        ui.clear()
-        total = len(self.exercises)
-        print(ui.bold("pylings") + ui.dim(" · Python interview trainer"))
-        print(ui.progress_bar(self.state.count_done(self.exercises), total))
-        print(ui.rule())
-        ex = self.ex
-        print(f"{ui.bold(f'{ex.index + 1}/{total}  {ex.name}')}  {ui.level_tag(ex.level)}")
-        print(f"Edit:  {ui.cyan(ex.path)}")
-        print(ui.rule())
-        if ex.is_review:
-            done = self.state.is_done(ex)
-            print(ui.yellow("Code review exercise: no tests."))
-            print(f"  Read {ui.bold(ex.path)} and write down every bug you find:")
-            print("  what goes wrong, an input that triggers it, and the fix.")
-            if done:
-                print(ui.green(f"\n✓ Marked done. Answer key: {ex.solution}"))
-                print("  Press " + ui.bold("n") + " for the next exercise.")
-            else:
-                print("\n  When you're finished, press " + ui.bold("n") + " to mark it done and see the answer key.")
-        elif self.result is not None:
-            print(ui.result_summary(ex, self.result))
-        hints = ui.hints_block(ex, self.state.hints_for(ex))
-        if hints:
-            print(ui.rule())
-            print(hints)
-        print(ui.rule())
-        if self.message:
-            print(self.message)
-            self.message = ""
-        print(ui.dim(KEYS_HELP), flush=True)
+    def show_list(self) -> None:
+        clear()
+        print(ui.exercise_list(self.session))
+        self.pause()
 
-    # -- key handling -----------------------------------------------------------------
-    def handle(self, key):
-        """Returns False to quit."""
-        ex = self.ex
-        if key == "q":
-            return False
-        if key == "h":
-            if not ex.hints:
-                self.message = ui.dim("This exercise has no hints.")
-            elif self.state.hints_for(ex) >= len(ex.hints):
-                self.message = ui.dim("No more hints. Re-read the spec and the failing test.")
-            else:
-                self.state.reveal_hint(ex)
-                self.state.save()
-        elif key == "r":
-            self.run_current()
-        elif key == "n":
-            if ex.is_review and not self.state.is_done(ex):
-                self.state.mark_done(ex)
-                self.state.current = ex.name
-                self.state.save()
-                return True  # show the answer key first; the next n moves on
-            if not self.state.is_done(ex):
-                self.message = ui.yellow("Not done yet: the tests have to pass first.")
-                return True
-            nxt = self.state.advance(self.exercises, ex)
-            self.state.save()
-            if nxt is None:
-                return False
-            self.ex = nxt
-            self.run_current()
-        elif key == "l":
-            ui.clear()
-            print(ui.exercise_list(self.exercises, self.state))
-            self.wait_for_key()
-        elif key == "c":
-            ui.clear()
-            actions.check_all(self.root, self.exercises, self.state)
-            self.ex = self.state.current_exercise(self.exercises) or ex
-            self.wait_for_key()
-            self.run_current()
-        elif key == "x":
-            print(ui.yellow(f"\nReset {ex.path} to the original? Your changes will be lost. [y/N] "),
-                  end="", flush=True)
-            answer = self.read_key() if self.interactive else input().strip().lower()[:1]
-            if answer == "y":
-                ok, msg = actions.reset(self.root, ex, self.state)
-                self.message = ui.green(msg) if ok else ui.red(msg)
-                self.run_current()
-            else:
-                self.message = ui.dim("Reset cancelled.")
-        elif key == "s":
-            if self.state.is_done(ex):
-                self.message = f"Solution: {ui.cyan(ex.solution)}"
-            else:
-                self.message = ui.yellow("Finish the exercise first. (Stuck? `python3 -m pylings solution "
-                                         f"{ex.name} --force`)")
-        return True
+    def check_all(self) -> None:
+        clear()
+        actions.check_all(self.session)
+        self.exercise = self.session.current or self.exercise
+        self.pause()
+        self.run_exercise()
 
-    # -- main loops -------------------------------------------------------------------
-    def loop(self):
-        if self.ex is None:
-            print(ui.green(ui.bold("🎉 Every exercise is done. Well played!")))
-            return
-        self.run_current()
-        if self.interactive:
-            with _cbreak(sys.stdin.fileno()):
-                self._interactive_loop()
+    def pause(self) -> None:
+        print("\n" + dim("Press any key to go back."), flush=True)
+        self.keyboard.wait_for_answer()
+
+    def confirm_reset(self) -> None:
+        question = f"Reset {self.exercise.path} to the original? Your changes will be lost. [y/N] "
+        print(yellow(f"\n{question}"), end="", flush=True)
+        if self.keyboard.wait_for_answer() == "y":
+            self.reset_exercise()
         else:
-            self._line_loop()
-        if self.state.current_exercise(self.exercises) is None:
-            print(ui.green(ui.bold("\n🎉 Every exercise is done. Well played!")))
+            self.message = dim("Reset cancelled.")
 
-    def _interactive_loop(self):
-        self.render()
-        seen = _mtimes(self.root, self.ex)
-        while True:
-            key = self.read_key(POLL_SECONDS)
-            if key is not None:
-                current = self.ex
-                if not self.handle(key):
-                    break
-                if self.ex is not current:
-                    seen = _mtimes(self.root, self.ex)
-                self.render()
-                continue
-            now = _mtimes(self.root, self.ex)
-            if now != seen:
-                time.sleep(0.05)  # let the editor finish writing the file
-                seen = _mtimes(self.root, self.ex)
-                self.run_current()
-                self.render()
+    def reset_exercise(self) -> None:
+        try:
+            actions.reset(self.session, self.exercise)
+            self.message = green(ui.reset_message(self.exercise))
+        except actions.ResetError as error:
+            self.message = red(error)
+        self.run_exercise()
 
-    def _line_loop(self):
-        """Fallback when stdin is not a terminal: one command per line, Enter re-runs."""
-        while True:
-            self.render()
-            try:
-                line = input("> ").strip().lower()
-            except EOFError:
-                break
-            key = line[:1] or "r"
-            if not self.handle(key):
-                break
+    def show_solution(self) -> None:
+        if self.state.is_done(self.exercise):
+            self.message = f"Solution: {cyan(self.exercise.solution)}"
+        else:
+            self.message = yellow(
+                "Finish the exercise first. "
+                f"(Stuck? `python3 -m pylings solution {self.exercise.name} --force`)"
+            )
+
+    def quit(self) -> None:
+        self.running = False
 
 
-def watch(root, exercises, state):
+def watch(session: Session) -> None:
+    if session.current is None:
+        print(ui.ALL_DONE)
+        return
     try:
-        Watcher(root, exercises, state).loop()
+        Watcher(session, session.current, keyboard.from_stdin()).loop()
     except KeyboardInterrupt:
         print()
+        return
+    if session.current is None:
+        print("\n" + ui.ALL_DONE)
